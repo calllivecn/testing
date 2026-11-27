@@ -1,5 +1,7 @@
 """生命游戏。依赖：numpy、pillow、tkinter；NVIDIA 加速可选装 CUDA 版 PyTorch。"""
 from collections import Counter
+from itertools import islice
+from time import perf_counter
 import tkinter as tk
 from tkinter import messagebox, ttk
 
@@ -19,6 +21,7 @@ class Board:
         self.tensor = None
         self.array = None
         self.cells = set()
+        self._population = 0
         self.backend = "CPU（稀疏）"
         if boundary == OPEN:
             return
@@ -49,6 +52,38 @@ class Board:
     def dense(self):
         return self.array if self.tensor is None else self.tensor
 
+    def copy_from(self, source):
+        """装入同尺寸棋局；新棋盘完全就绪后才由界面接管。"""
+        if self.dense() is None and source.dense() is None:
+            self.cells = source.cells.copy()
+        elif source.dense() is None:
+            points = iter(source.cells)
+            while batch := list(islice(points, 65536)):
+                ys, xs = zip(*batch)
+                self.dense()[list(ys), list(xs)] = 1
+        elif self.tensor is not None and source.tensor is not None:
+            self.tensor.copy_(source.tensor)
+        else:
+            # 按矩形分块，转换到稀疏集合时也不必在主存展开整个棋盘。
+            width = min(self.cols, 65536)
+            height = max(1, 65536 // width)
+            for y in range(0, self.rows, height):
+                for x in range(0, self.cols, width):
+                    h, w = min(height, self.rows - y), min(width, self.cols - x)
+                    block = source.visible(y, x, h, w)
+                    if self.tensor is not None:
+                        import torch
+                        self.tensor[y:y+h, x:x+w].copy_(torch.from_numpy(block))
+                    elif self.array is not None:
+                        self.array[y:y+h, x:x+w] = block
+                    else:
+                        ys, xs = block.nonzero()
+                        self.cells.update(zip((ys + y).tolist(), (xs + x).tolist()))
+        if self.tensor is not None:
+            import torch
+            torch.cuda.synchronize(self.tensor.device)
+        self._population = len(source.cells) if source.dense() is None else source._population
+
     def step(self):
         grid = self.dense()
         if grid is None:
@@ -76,14 +111,17 @@ class Board:
             y, x = dy + 1, dx + 1
             counts += padded[y:y + self.rows, x:x + self.cols]
         grid[:] = (counts == 3) | ((counts == 2) & (grid == 1))
+        self._population = None
 
     def clear(self):
         if self.dense() is None:
             self.cells.clear()
         else:
             self.dense()[:] = 0
+        self._population = 0
 
     def randomize(self):
+        self._population = None
         grid = self.dense()
         if self.tensor is not None:
             grid.random_(0, 4)
@@ -104,6 +142,8 @@ class Board:
             self.cells.symmetric_difference_update([(y, x)])
         else:
             self.dense()[y, x] ^= 1
+            if self._population is not None:
+                self._population += 1 if self.dense()[y, x].item() else -1
 
     def visible(self, y, x, h, w):
         grid = self.dense()
@@ -121,9 +161,14 @@ class Board:
         return part
 
     def population(self):
-        if self.tensor is not None:
-            return self.tensor.count_nonzero().item()
-        return np.count_nonzero(self.array) if self.array is not None else len(self.cells)
+        if self.dense() is None:
+            return len(self.cells)
+        if self._population is None:
+            if self.tensor is not None:
+                self._population = self.tensor.count_nonzero().item()
+            else:
+                self._population = int(np.count_nonzero(self.array))
+        return self._population
 
 
 class LifeApp:
@@ -134,6 +179,7 @@ class LifeApp:
         self.size, self.refresh, self.delay = 4, 1, 100
         self.left = self.top = self.generation = 0
         self.running = False
+        self.frame_steps = 0
         self.timer = self.last_cell = None
         self.device = AUTO
         self.board = Board(200, 200, WRAP, AUTO)
@@ -198,22 +244,35 @@ class LifeApp:
             return
         mode, device = self.boundary.get(), self.compute.get()
         old = self.board
-        rebuild = (mode, device) != (old.boundary, self.device)
+        rebuild = mode != old.boundary
         if mode != OPEN and (rows, cols) != (old.rows, old.cols):
             rebuild = True
-        if rebuild:
-            if old.population() and not messagebox.askyesno("重建棋盘", "更改棋盘或计算设备将清空当前棋局，继续吗？"):
+        migrate = device != self.device and mode != OPEN
+        if old.tensor is not None and device in (AUTO, GPU):
+            migrate = False
+        if rebuild or migrate:
+            if rebuild and old.population() and not messagebox.askyesno("重建棋盘", "更改棋盘尺寸或边界将清空当前棋局，继续吗？"):
                 return
             try:
                 board = Board(rows, cols, mode, device)
-            except (ValueError, MemoryError) as exc:
+                if not rebuild:
+                    if board.backend == old.backend:
+                        board = old
+                    else:
+                        board.copy_from(old)
+            except (ValueError, MemoryError, RuntimeError, OverflowError) as exc:
                 messagebox.showerror("无法建立棋盘", str(exc))
                 return
-            self.stop()
-            self.board, self.device = board, device
-            self.generation = self.left = self.top = 0
+            if rebuild:
+                self.stop()
+                self.frame_steps = 0
+                self.generation = self.left = self.top = 0
+            self.board = board
         else:
             old.rows, old.cols = rows, cols
+        self.device = device
+        if refresh != self.refresh:
+            self.frame_steps = 0
         self.size, self.refresh = size, refresh
         self.draw()
 
@@ -264,7 +323,7 @@ class LifeApp:
             delay = self.delay
         self.speed.delete(0, "end")
         self.speed.insert(0, str(delay))
-        if delay != self.delay and self.running:
+        if delay != self.delay and self.running and not self.frame_steps:
             self.root.after_cancel(self.timer)
             self.timer = self.root.after(delay, self.tick)
         self.delay = delay
@@ -279,6 +338,7 @@ class LifeApp:
     def play(self):
         if self.running:
             self.stop()
+            self.draw()
         else:
             self.set_speed()
             self.running = True
@@ -287,31 +347,46 @@ class LifeApp:
 
     def tick(self):
         self.timer = None
-        if self.advance(self.refresh):
-            # 先让 Tk 完成重绘，0 ms 模式也能正常显示和暂停。
-            self.timer = self.root.after_idle(self.queue_tick)
+        self.advance()
 
     def queue_tick(self):
         self.timer = self.root.after(self.delay, self.tick)
 
-    def advance(self, steps):
+    def advance(self):
         try:
-            for _ in range(steps):
+            deadline = perf_counter() + 0.012
+            steps = 0
+            while True:
                 self.board.step()
                 self.generation += 1
+                if not self.running:
+                    break
+                self.frame_steps += 1
+                steps += 1
+                if self.frame_steps >= self.refresh:
+                    break
+                if perf_counter() >= deadline or (self.board.tensor is not None and steps >= 8):
+                    # 限制异步 CUDA 队列长度，避免暂停时还要等待大量已提交的代。
+                    if self.board.tensor is not None:
+                        import torch
+                        torch.cuda.synchronize(self.board.tensor.device)
+                    self.timer = self.root.after(1, self.tick)
+                    return
+            self.frame_steps = 0
             self.draw()
-            return True
+            if self.running:
+                self.timer = self.root.after_idle(self.queue_tick)
         except (MemoryError, RuntimeError) as exc:
             self.stop()
             messagebox.showerror("演化失败", str(exc) or "内存不足")
-            return False
 
     def single(self):
         self.stop()
-        self.advance(1)
+        self.advance()
 
     def clear(self):
         self.board.clear()
+        self.frame_steps = 0
         self.generation = 0
         self.draw()
 
@@ -325,6 +400,7 @@ class LifeApp:
         except (MemoryError, RuntimeError) as exc:
             messagebox.showerror("随机填充失败", str(exc) or "内存不足")
             return
+        self.frame_steps = 0
         self.generation = 0
         self.draw()
 
